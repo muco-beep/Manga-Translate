@@ -1,0 +1,688 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Proje dosyalarini olustur
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MangaCeviri"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.mangaceviri.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.mangaceviri.app"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+
+          dependencies {
+              implementation 'com.google.mlkit:text-recognition:16.0.1'
+              implementation 'com.google.mlkit:translate:17.0.3'
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="Manga Çeviri"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/mangaceviri/app
+          cat > app/src/main/java/com/mangaceviri/app/MainActivity.kt <<'EOF'
+          package com.mangaceviri.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private val reqCapture = 1001
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad * 2, pad, pad)
+
+                  val info = TextView(this)
+                  info.textSize = 16f
+                  info.text = "Manga Çeviri v0.1\n\n" +
+                      "Nasıl kullanılır:\n" +
+                      "1) Üstte gösterme iznini ver\n" +
+                      "2) Baloncuğu başlat. Ekran paylaşımı sorulunca TÜM EKRAN'ı seç\n" +
+                      "3) Manga uygulamanı aç, sağdaki baloncuğa dokun, Çevir'e bas\n" +
+                      "4) Çeviriyi kapatmak için ekrana dokun\n\n" +
+                      "Şimdilik: İngilizce -> Türkçe\n" +
+                      "İlk çeviride dil paketi iner, internet açık olsun.\n"
+                  root.addView(info)
+
+                  root.addView(makeButton("1) Üstte gösterme izni ver") {
+                      if (Settings.canDrawOverlays(this)) {
+                          toast("İzin zaten verilmiş ✓")
+                      } else {
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                      }
+                  })
+                  root.addView(makeButton("2) Baloncuğu başlat") { startCapture() })
+                  root.addView(makeButton("Durdur") {
+                      stopService(Intent(this, OverlayService::class.java))
+                      toast("Durduruldu")
+                  })
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              private fun makeButton(label: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun toast(msg: String) {
+                  Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+              }
+
+              private fun startCapture() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Önce 1. adımdaki izni ver")
+                      return
+                  }
+                  stopService(Intent(this, OverlayService::class.java))
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == reqCapture && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, OverlayService::class.java)
+                      i.putExtra("code", resultCode)
+                      i.putExtra("data", data)
+                      startForegroundService(i)
+                      moveTaskToBack(true)
+                  } else if (requestCode == reqCapture) {
+                      toast("Ekran paylaşımı izni verilmedi")
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/mangaceviri/app
+          cat > app/src/main/java/com/mangaceviri/app/OverlayService.kt <<'EOF'
+          package com.mangaceviri.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.text.Layout
+          import android.text.StaticLayout
+          import android.text.TextPaint
+          import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.Text
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import java.util.Locale
+          import kotlin.math.abs
+
+          class Item(val rect: Rect, val src: String, var out: String = "")
+
+          class OverlayService : Service() {
+
+              private lateinit var wm: WindowManager
+              private val main = Handler(Looper.getMainLooper())
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vDisplay: VirtualDisplay? = null
+              private var sw = 0
+              private var sh = 0
+              private var bubbleRoot: LinearLayout? = null
+              private var resultView: View? = null
+              private var busy = false
+
+              private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val translator = Translation.getClient(
+                  TranslatorOptions.Builder()
+                      .setSourceLanguage(TranslateLanguage.ENGLISH)
+                      .setTargetLanguage(TranslateLanguage.TURKISH)
+                      .build()
+              )
+              private val trLocale = Locale("tr")
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startAsForeground()
+                  if (intent == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val code = intent.getIntExtra("code", 0)
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data")
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  projection = mpm.getMediaProjection(code, data)
+                  setupCapture()
+                  showBubble()
+                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                      .addOnSuccessListener { toast("Çeviri modeli hazır ✓") }
+                      .addOnFailureListener { toast("Dil paketi inmedi, interneti kontrol et") }
+                  return START_NOT_STICKY
+              }
+
+              private fun startAsForeground() {
+                  val chId = "manga_ceviri"
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(chId, "Manga Çeviri", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val n = Notification.Builder(this, chId)
+                      .setContentTitle("Manga Çeviri çalışıyor")
+                      .setContentText("Baloncuğa dokun")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun toast(msg: String) {
+                  Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+              }
+
+              // ---------- Ekran yakalama ----------
+
+              private fun setupCapture() {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      val b = wm.maximumWindowMetrics.bounds
+                      sw = b.width()
+                      sh = b.height()
+                  } else {
+                      val dm = DisplayMetrics()
+                      @Suppress("DEPRECATION")
+                      wm.defaultDisplay.getRealMetrics(dm)
+                      sw = dm.widthPixels
+                      sh = dm.heightPixels
+                  }
+                  val dpi = resources.displayMetrics.densityDpi
+                  reader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2)
+                  projection!!.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          main.post { stopSelf() }
+                      }
+                  }, main)
+                  vDisplay = projection!!.createVirtualDisplay(
+                      "manga", sw, sh, dpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader!!.surface, null, null
+                  )
+              }
+
+              private fun captureAndTranslate() {
+                  if (busy) return
+                  busy = true
+                  bubbleRoot?.visibility = View.INVISIBLE
+                  main.postDelayed({ grabFrame(0) }, 300)
+              }
+
+              private fun grabFrame(tries: Int) {
+                  val img = try {
+                      reader?.acquireLatestImage()
+                  } catch (e: Exception) {
+                      null
+                  }
+                  if (img == null) {
+                      if (tries < 8) {
+                          main.postDelayed({ grabFrame(tries + 1) }, 150)
+                      } else {
+                          fail("Ekran yakalanamadı, tekrar dene")
+                      }
+                      return
+                  }
+                  val plane = img.planes[0]
+                  val rowPadding = plane.rowStride - plane.pixelStride * sw
+                  val wide = Bitmap.createBitmap(
+                      sw + rowPadding / plane.pixelStride, sh, Bitmap.Config.ARGB_8888
+                  )
+                  wide.copyPixelsFromBuffer(plane.buffer)
+                  img.close()
+                  val shot = Bitmap.createBitmap(wide, 0, 0, sw, sh)
+                  runOcr(shot)
+              }
+
+              private fun fail(msg: String) {
+                  busy = false
+                  bubbleRoot?.visibility = View.VISIBLE
+                  toast(msg)
+              }
+
+              // ---------- OCR + Çeviri ----------
+
+              private fun runOcr(shot: Bitmap) {
+                  toast("Yazılar okunuyor…")
+                  recognizer.process(InputImage.fromBitmap(shot, 0))
+                      .addOnSuccessListener { text ->
+                          val blocks = text.textBlocks.filter { b ->
+                              b.boundingBox != null && b.text.count { c -> c.isLetter() } >= 2
+                          }
+                          if (blocks.isEmpty()) {
+                              fail("Yazı bulunamadı")
+                          } else {
+                              translateBlocks(shot, blocks)
+                          }
+                      }
+                      .addOnFailureListener { fail("Yazı okuma hatası") }
+              }
+
+              private fun normalize(s: String): String {
+                  val clean = s.replace("\n", " ").replace(Regex("\\s+"), " ").trim()
+                  val letters = clean.filter { c -> c.isLetter() }
+                  return if (letters.isNotEmpty() && letters.all { c -> c.isUpperCase() }) {
+                      clean.lowercase()
+                  } else {
+                      clean
+                  }
+              }
+
+              private fun translateBlocks(shot: Bitmap, blocks: List<Text.TextBlock>) {
+                  val items = blocks.map { b -> Item(b.boundingBox!!, normalize(b.text)) }
+                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                      .addOnSuccessListener {
+                          toast("Çevriliyor…")
+                          var left = items.size
+                          for (item in items) {
+                              translator.translate(item.src)
+                                  .addOnSuccessListener { r -> item.out = capFirst(r) }
+                                  .addOnFailureListener { item.out = item.src }
+                                  .addOnCompleteListener {
+                                      left--
+                                      if (left == 0) showResult(shot, items)
+                                  }
+                          }
+                      }
+                      .addOnFailureListener { fail("Dil paketi yok, interneti aç") }
+              }
+
+              private fun capFirst(s: String): String {
+                  if (s.isEmpty()) return s
+                  return s.substring(0, 1).uppercase(trLocale) + s.substring(1)
+              }
+
+              // ---------- Sonuç ekranı ----------
+
+              private fun showResult(shot: Bitmap, items: List<Item>) {
+                  val v = ResultView(this, shot, items)
+                  v.setOnClickListener { closeResult() }
+                  val lp = WindowManager.LayoutParams(
+                      sw, sh,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      lp.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  wm.addView(v, lp)
+                  resultView = v
+                  toast("Kapatmak için ekrana dokun")
+              }
+
+              private fun closeResult() {
+                  resultView?.let {
+                      try {
+                          wm.removeView(it)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  resultView = null
+                  bubbleRoot?.visibility = View.VISIBLE
+                  busy = false
+              }
+
+              inner class ResultView(ctx: Context, private val shot: Bitmap, private val items: List<Item>) :
+                  View(ctx) {
+
+                  private val bg = Paint()
+                  private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+
+                  override fun onDraw(canvas: Canvas) {
+                      canvas.drawBitmap(shot, 0f, 0f, null)
+                      val pad = dp(4)
+                      for (item in items) {
+                          val r = Rect(item.rect)
+                          r.inset(-pad, -pad)
+                          if (!r.intersect(0, 0, shot.width, shot.height)) continue
+                          bg.color = sampleColor(r)
+                          canvas.drawRect(r, bg)
+                          val lum = (Color.red(bg.color) * 299 + Color.green(bg.color) * 587 +
+                              Color.blue(bg.color) * 114) / 1000
+                          tp.color = if (lum > 140) Color.BLACK else Color.WHITE
+                          val w = (r.width() - dp(4)).coerceAtLeast(10)
+                          var size = dp(22).toFloat()
+                          val min = dp(9).toFloat()
+                          var layout: StaticLayout
+                          while (true) {
+                              tp.textSize = size
+                              layout = StaticLayout.Builder
+                                  .obtain(item.out, 0, item.out.length, tp, w)
+                                  .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                                  .build()
+                              if (layout.height <= r.height() - dp(2) || size <= min) break
+                              size -= dp(1).coerceAtLeast(1)
+                          }
+                          canvas.save()
+                          canvas.translate(
+                              r.left + dp(2).toFloat(),
+                              r.top + (r.height() - layout.height) / 2f
+                          )
+                          layout.draw(canvas)
+                          canvas.restore()
+                      }
+                  }
+
+                  private fun sampleColor(r: Rect): Int {
+                      val xs = intArrayOf(r.left, (r.left + r.right) / 2, r.right - 1)
+                      val ys = intArrayOf(r.top, (r.top + r.bottom) / 2, r.bottom - 1)
+                      var rr = 0
+                      var gg = 0
+                      var bb = 0
+                      var n = 0
+                      for (xi in 0..2) {
+                          for (yi in 0..2) {
+                              if (xi == 1 && yi == 1) continue
+                              val x = xs[xi].coerceIn(0, shot.width - 1)
+                              val y = ys[yi].coerceIn(0, shot.height - 1)
+                              val p = shot.getPixel(x, y)
+                              rr += Color.red(p)
+                              gg += Color.green(p)
+                              bb += Color.blue(p)
+                              n++
+                          }
+                      }
+                      return Color.rgb(rr / n, gg / n, bb / n)
+                  }
+              }
+
+              // ---------- Baloncuk ----------
+
+              private fun menuItem(label: String, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 16f
+                  t.setPadding(dp(14), dp(10), dp(14), dp(10))
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun showBubble() {
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+
+                  val bubble = TextView(this)
+                  bubble.text = "文"
+                  bubble.textSize = 20f
+                  bubble.setTextColor(Color.WHITE)
+                  bubble.gravity = Gravity.CENTER
+                  val shape = GradientDrawable()
+                  shape.shape = GradientDrawable.OVAL
+                  shape.setColor(0xCC6200EE.toInt())
+                  bubble.background = shape
+
+                  val menuBox = LinearLayout(this)
+                  menuBox.orientation = LinearLayout.VERTICAL
+                  menuBox.setBackgroundColor(0xEE222222.toInt())
+                  menuBox.visibility = View.GONE
+                  menuBox.addView(menuItem("🌐 Çevir") {
+                      menuBox.visibility = View.GONE
+                      captureAndTranslate()
+                  })
+                  menuBox.addView(menuItem("✖ Kapat") { stopSelf() })
+
+                  val bubbleLp = LinearLayout.LayoutParams(dp(52), dp(52))
+                  bubbleLp.gravity = Gravity.END
+                  root.addView(bubble, bubbleLp)
+                  val menuLp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  menuLp.gravity = Gravity.END
+                  root.addView(menuBox, menuLp)
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.END
+                  lp.x = 0
+                  lp.y = sh / 3
+
+                  bubble.setOnTouchListener(object : View.OnTouchListener {
+                      var startX = 0
+                      var startY = 0
+                      var downX = 0f
+                      var downY = 0f
+                      var moved = false
+
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  startX = lp.x
+                                  startY = lp.y
+                                  downX = e.rawX
+                                  downY = e.rawY
+                                  moved = false
+                                  return true
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val mx = e.rawX - downX
+                                  val my = e.rawY - downY
+                                  if (abs(mx) > dp(8) || abs(my) > dp(8)) moved = true
+                                  if (moved) {
+                                      lp.x = (startX - mx).toInt().coerceIn(0, sw - dp(60))
+                                      lp.y = (startY + my).toInt().coerceIn(0, sh - dp(60))
+                                      wm.updateViewLayout(root, lp)
+                                  }
+                                  return true
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  if (!moved) {
+                                      menuBox.visibility =
+                                          if (menuBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                                  }
+                                  return true
+                              }
+                          }
+                          return false
+                      }
+                  })
+
+                  wm.addView(root, lp)
+                  bubbleRoot = root
+              }
+
+              override fun onDestroy() {
+                  main.removeCallbacksAndMessages(null)
+                  try {
+                      resultView?.let { wm.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      bubbleRoot?.let { wm.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      vDisplay?.release()
+                      reader?.close()
+                      projection?.stop()
+                  } catch (e: Exception) {
+                  }
+                  recognizer.close()
+                  translator.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+      - name: APK derle
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Release olustur
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
